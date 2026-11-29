@@ -1,5 +1,3 @@
-"""Masked 3x3 Grid Transformer reasoner operating directly on raw attribute integers."""
-
 import numpy as np
 import torch
 import torch.nn as nn
@@ -10,9 +8,12 @@ ATTRS = ("type", "size", "color")
 MASK_TOKEN = 10
 
 
-class TransformerReasoner(nn.Module):
-    """Transformer encoder predicting the row-wise rule and masked 9th cell value."""
+def _first_col(arr):
+    arr = np.asarray(arr)
+    return arr[:, 0] if arr.ndim == 2 else arr
 
+
+class TransformerReasoner(nn.Module):
     def __init__(self, d_model=64, nhead=4, num_layers=3, dim_feedforward=256, dropout=0.1):
         super().__init__()
         self.hparams = {
@@ -37,25 +38,18 @@ class TransformerReasoner(nn.Module):
         self.val_head = nn.Linear(d_model, 10)
 
     def forward(self, seqs, attr_ids):
-        """Return (rule_logits, val_logits) from [v0..v7, MASK] sequences and attribute IDs."""
         pos = torch.arange(9, device=seqs.device).unsqueeze(0)
         h = self.val_emb(seqs) + self.pos_emb(pos) + self.attr_emb(attr_ids).unsqueeze(1)
         mask_feat = self.encoder(h)[:, 8]
         return self.rule_head(mask_feat), self.val_head(mask_feat)
 
     def solve_from_arrays(self, type_arr, size_arr, color_arr, device=None):
-        """Infer rules and rank 8 candidates from (16, 2) or (16,) integer arrays."""
         if device is None:
             device = next(self.parameters()).device
-        arrs = [
-            (np.asarray(arr)[:, 0] if np.asarray(arr).ndim == 2 else np.asarray(arr))
-            for arr in (type_arr, size_arr, color_arr)
-        ]
-        seqs = torch.tensor(
-            [[int(x) for x in arr[:8]] + [MASK_TOKEN] for arr in arrs],
-            dtype=torch.long,
-            device=device,
-        )
+
+        cols = [_first_col(arr) for arr in (type_arr, size_arr, color_arr)]
+        seq_rows = [[int(x) for x in col[:8]] + [MASK_TOKEN] for col in cols]
+        seqs = torch.tensor(seq_rows, dtype=torch.long, device=device)
         attr_ids = torch.arange(3, dtype=torch.long, device=device)
 
         was_training = self.training
@@ -70,7 +64,11 @@ class TransformerReasoner(nn.Module):
 
         scores = np.zeros(8, dtype=np.float64)
         for k in range(8):
-            scores[k] = sum(float(log_probs[i, int(arrs[i][8 + k])]) for i in range(3))
+            total = 0.0
+            for i in range(3):
+                val_k = int(cols[i][8 + k])
+                total += float(log_probs[i, val_k])
+            scores[k] = total
 
         comp_rules = [("Constant", "Number/Position")]
         for i, attr in enumerate(ATTRS):
