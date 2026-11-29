@@ -1,5 +1,3 @@
-"""Evaluate trained perception CNN and full CNN -> Symbolic Solver pipeline."""
-
 import argparse
 from pathlib import Path
 import matplotlib.pyplot as plt
@@ -26,7 +24,6 @@ ATTR_NAMES = {
 
 
 def load_model(ckpt_path, device):
-    """Load PerceptionNet weights and metadata from checkpoint."""
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     model = PerceptionNet(backbone=ckpt["backbone"], attrs=ckpt["attrs"]).to(device)
     model.load_state_dict(ckpt["state_dict"])
@@ -35,7 +32,6 @@ def load_model(ckpt_path, device):
 
 
 def _print_confusions(attr, cm, names):
-    """Print top off-diagonal confusions for one attribute."""
     pairs = []
     for i in range(cm.shape[0]):
         for j in range(cm.shape[1]):
@@ -77,11 +73,11 @@ def main():
             logits = model(torch.from_numpy(imgs).unsqueeze(1).to(device))
         preds = {a: logits[a].argmax(dim=1).cpu().numpy() for a in attrs}
 
-        gt = {
-            a: np.array([prob["panels"][p][0][a] - (1 if a == "type" else 0) for p in range(16)], dtype=np.int64)
-            for a in attrs
-        }
+        gt = {}
         for a in attrs:
+            offset = 1 if a == "type" else 0
+            vals = [prob["panels"][p][0][a] - offset for p in range(16)]
+            gt[a] = np.array(vals, dtype=np.int64)
             y_true[a].append(gt[a])
             y_pred[a].append(preds[a])
 
@@ -98,10 +94,14 @@ def main():
             pred_ans.append(res["answer"])
             oracle_ans.append(oracle["answer"])
 
-            panel_errs = [
-                f"p{p}:{a} {ATTR_NAMES[a][gt[a][p]]}->{ATTR_NAMES[a][preds[a][p]]}"
-                for p in range(16) for a in attrs if gt[a][p] != preds[a][p]
-            ]
+            panel_errs = []
+            for p in range(16):
+                for a in attrs:
+                    if gt[a][p] != preds[a][p]:
+                        t_name = ATTR_NAMES[a][gt[a][p]]
+                        p_name = ATTR_NAMES[a][preds[a][p]]
+                        panel_errs.append(f"p{p}:{a} {t_name}->{p_name}")
+
             if panel_errs:
                 perc_err_problems += 1
                 if res["answer"] == prob["target"]:
@@ -124,7 +124,10 @@ def main():
         print(f"  {a:<6}: Acc={attr_summary[a]['accuracy']*100:.2f}% | Macro-F1={attr_summary[a]['macro_f1']*100:.2f}%")
         print("    Per-class F1: " + ", ".join(f"{k}={v*100:.1f}%" for k, v in cm_res["per_class_f1"].items()))
         if args.save_cm_dir:
-            fig = plot_confusion_matrix(cms[a], names, title=f"{ckpt['backbone']} - {a}", save_path=Path(args.save_cm_dir) / f"cm_{ckpt['backbone']}_{a}.png")
+            fig = plot_confusion_matrix(
+                cms[a], names, title=f"{ckpt['backbone']} - {a}",
+                save_path=Path(args.save_cm_dir) / f"cm_{ckpt['backbone']}_{a}.png",
+            )
             plt.close(fig)
 
     print("\n--- Perception Confusion Summary ---")
