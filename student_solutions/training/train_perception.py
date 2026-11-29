@@ -1,5 +1,3 @@
-"""Train visual perception models (single or multi-head) on RAVEN-I panels."""
-
 import argparse
 from pathlib import Path
 import random
@@ -14,7 +12,6 @@ from student_solutions.utils.data_loader import RAVENPanelDataset
 
 
 def set_seed(seed):
-    """Fix random seeds across Python, NumPy, and PyTorch for reproducibility."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -23,7 +20,6 @@ def set_seed(seed):
 
 
 def run_epoch(model, loader, attrs, criterion, device, optimizer=None):
-    """Run one training or validation epoch and return (avg_loss, acc_dict)."""
     is_train = optimizer is not None
     model.train() if is_train else model.eval()
     total_loss, total_samples = 0.0, 0
