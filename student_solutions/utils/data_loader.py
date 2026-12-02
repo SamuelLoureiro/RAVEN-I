@@ -1,5 +1,3 @@
-"""PyTorch Datasets for full RAVEN-I problems and individual panels."""
-
 from pathlib import Path
 import cv2
 import numpy as np
@@ -18,11 +16,10 @@ MAX_SLOTS = 9
 
 
 def get_files(data_dir, configs=None, split="train", max_per_config=None):
-    """Return sorted (config_name, npz_path) pairs for a given split ('train'/'val'/'test')."""
     if split not in {"train", "val", "test"}:
         raise ValueError(f"Invalid split: {split}")
     root = Path(data_dir)
-    if configs is None:
+    if configs is None or configs == "all" or configs == ["all"]:
         cfg_list = [c for c in CONFIGURATIONS if (root / c).is_dir()]
     elif isinstance(configs, str):
         cfg_list = [configs]
@@ -44,24 +41,54 @@ def get_files(data_dir, configs=None, split="train", max_per_config=None):
 
 
 def _pack_panel(panel_comps):
-    """Pack up to 2 components of one panel into fixed-size padded arrays."""
-    t = np.full(MAX_COMPONENTS, -1, dtype=np.int64)
-    s = np.full(MAX_COMPONENTS, -1, dtype=np.int64)
-    c = np.full(MAX_COMPONENTS, -1, dtype=np.int64)
-    n = np.full(MAX_COMPONENTS, -1, dtype=np.int64)
-    pos = np.zeros((MAX_COMPONENTS, MAX_SLOTS), dtype=np.float32)
+    # -1 marks both absent components and non-uniform attributes (ignored by CE loss)
+    type_arr = np.full(MAX_COMPONENTS, -1, dtype=np.int64)
+    size_arr = np.full(MAX_COMPONENTS, -1, dtype=np.int64)
+    color_arr = np.full(MAX_COMPONENTS, -1, dtype=np.int64)
+    number_arr = np.full(MAX_COMPONENTS, -1, dtype=np.int64)
+    pos_mask = np.zeros((MAX_COMPONENTS, MAX_SLOTS), dtype=np.float32)
+    pos_valid = np.zeros((MAX_COMPONENTS, MAX_SLOTS), dtype=np.float32)
+    uniform = np.full((MAX_COMPONENTS, 3), -1.0, dtype=np.float32)
 
     for i, comp in enumerate(panel_comps[:MAX_COMPONENTS]):
-        t[i] = comp["type"] - 1  # XML 1..5 -> 0..4 for CrossEntropyLoss
-        s[i] = comp["size"]
-        c[i] = comp["color"]
-        n[i] = comp["number"]
-        pos[i, : comp["num_slots"]] = comp["position_mask"]
-    return t, s, c, n, pos
+        entities = comp["entities"]
+        is_u_type = len({e["type"] for e in entities}) == 1
+        is_u_size = len({e["size"] for e in entities}) == 1
+        is_u_color = len({e["color"] for e in entities}) == 1
+        uniform[i, 0] = 1.0 if is_u_type else 0.0
+        uniform[i, 1] = 1.0 if is_u_size else 0.0
+        uniform[i, 2] = 1.0 if is_u_color else 0.0
+        if is_u_type:
+            type_arr[i] = comp["type"] - 1
+        if is_u_size:
+            size_arr[i] = comp["size"]
+        if is_u_color:
+            color_arr[i] = comp["color"]
+        number_arr[i] = comp["number"]
+        num_slots = comp["num_slots"]
+        pos_mask[i, :num_slots] = comp["position_mask"]
+        pos_valid[i, :num_slots] = 1.0
+    return type_arr, size_arr, color_arr, number_arr, pos_mask, pos_valid, uniform
+
+
+def _pack_problem_panels(panels):
+    type_arr = np.full((16, MAX_COMPONENTS), -1, dtype=np.int64)
+    size_arr = np.full((16, MAX_COMPONENTS), -1, dtype=np.int64)
+    color_arr = np.full((16, MAX_COMPONENTS), -1, dtype=np.int64)
+    number_arr = np.full((16, MAX_COMPONENTS), -1, dtype=np.int64)
+    pos_mask = np.zeros((16, MAX_COMPONENTS, MAX_SLOTS), dtype=np.float32)
+    pos_valid = np.zeros((16, MAX_COMPONENTS, MAX_SLOTS), dtype=np.float32)
+    uniform = np.full((16, MAX_COMPONENTS, 3), -1.0, dtype=np.float32)
+
+    for p_idx, comps in enumerate(panels):
+        packed = _pack_panel(comps)
+        type_arr[p_idx], size_arr[p_idx], color_arr[p_idx] = packed[0], packed[1], packed[2]
+        number_arr[p_idx], pos_mask[p_idx] = packed[3], packed[4]
+        pos_valid[p_idx], uniform[p_idx] = packed[5], packed[6]
+    return type_arr, size_arr, color_arr, number_arr, pos_mask, pos_valid, uniform
 
 
 def _pack_rules(rules_by_comp):
-    """Pack rule indices (0..3) into shape (2, 4) for [Number/Position, Type, Size, Color]."""
     out = np.full((MAX_COMPONENTS, 4), -1, dtype=np.int64)
     slot_map = {"Number/Position": 0, "Number": 0, "Position": 0, "Type": 1, "Size": 2, "Color": 3}
     for i, comp_rules in enumerate(rules_by_comp[:MAX_COMPONENTS]):
@@ -71,15 +98,12 @@ def _pack_rules(rules_by_comp):
 
 
 def _resize_batch(images, image_size):
-    """Resize (N, H, W) grayscale images if image_size is given."""
     if image_size is None or images.shape[-1] == image_size:
         return images
     return np.stack([cv2.resize(img, (image_size, image_size), interpolation=cv2.INTER_AREA) for img in images])
 
 
 class RAVENDataset(Dataset):
-    """Problem-level dataset: returns all 16 images, attributes, rules, and target (0..7)."""
-
     def __init__(self, data_dir, configs=None, split="train", image_size=None, max_per_config=None):
         self.samples = get_files(data_dir, configs, split, max_per_config)
         self.image_size = image_size
@@ -88,22 +112,13 @@ class RAVENDataset(Dataset):
         return len(self.samples)
 
     def get_problem(self, idx):
-        """Return full parsed symbolic dict + images for visualization or symbolic solving."""
         return load_problem(self.samples[idx][1], load_images=True)
 
     def __getitem__(self, idx):
         cfg, npz_path = self.samples[idx]
         prob = load_problem(npz_path, load_images=True)
         imgs = _resize_batch(prob["images"], self.image_size).astype(np.float32) / 255.0
-
-        t = np.full((16, MAX_COMPONENTS), -1, dtype=np.int64)
-        s = np.full((16, MAX_COMPONENTS), -1, dtype=np.int64)
-        c = np.full((16, MAX_COMPONENTS), -1, dtype=np.int64)
-        n = np.full((16, MAX_COMPONENTS), -1, dtype=np.int64)
-        pos = np.zeros((16, MAX_COMPONENTS, MAX_SLOTS), dtype=np.float32)
-        for p_idx, comps in enumerate(prob["panels"]):
-            t[p_idx], s[p_idx], c[p_idx], n[p_idx], pos[p_idx] = _pack_panel(comps)
-
+        t, s, c, n, pos, pos_valid, uni = _pack_problem_panels(prob["panels"])
         return {
             "images": torch.from_numpy(imgs),
             "target": torch.tensor(prob["target"], dtype=torch.long),
@@ -112,6 +127,8 @@ class RAVENDataset(Dataset):
             "color": torch.from_numpy(c),
             "number": torch.from_numpy(n),
             "position_mask": torch.from_numpy(pos),
+            "pos_valid": torch.from_numpy(pos_valid),
+            "uniform": torch.from_numpy(uni),
             "rules": torch.from_numpy(_pack_rules(prob["rules"])),
             "num_components": prob["num_components"],
             "config_idx": CONFIGURATIONS.index(cfg),
@@ -119,19 +136,19 @@ class RAVENDataset(Dataset):
 
 
 class RAVENPanelDataset(Dataset):
-    """Panel-level dataset: returns one (1, H, W) image and its attributes for CNN training."""
-
-    def __init__(self, data_dir, configs="center_single", split="train", image_size=None, max_per_config=None):
+    def __init__(self, data_dir, configs=None, split="train", image_size=None, max_per_config=None, by_problem=False):
         self.samples = get_files(data_dir, configs, split, max_per_config)
         self.image_size = image_size
+        self.by_problem = by_problem
         n_prob = len(self.samples)
 
-        # Parse all XML labels once here so training epochs don't re-parse XML files
         self.type = np.full((n_prob, 16, MAX_COMPONENTS), -1, dtype=np.int64)
         self.size = np.full((n_prob, 16, MAX_COMPONENTS), -1, dtype=np.int64)
         self.color = np.full((n_prob, 16, MAX_COMPONENTS), -1, dtype=np.int64)
         self.number = np.full((n_prob, 16, MAX_COMPONENTS), -1, dtype=np.int64)
         self.position_mask = np.zeros((n_prob, 16, MAX_COMPONENTS, MAX_SLOTS), dtype=np.float32)
+        self.pos_valid = np.zeros((n_prob, 16, MAX_COMPONENTS, MAX_SLOTS), dtype=np.float32)
+        self.uniform = np.full((n_prob, 16, MAX_COMPONENTS, 3), -1.0, dtype=np.float32)
         self.num_components = np.zeros(n_prob, dtype=np.int64)
         self.config_idx = np.zeros(n_prob, dtype=np.int64)
 
@@ -139,26 +156,39 @@ class RAVENPanelDataset(Dataset):
             xml = parse_xml(npz_path.with_suffix(".xml"))
             self.num_components[i] = len(xml["panels"][0])
             self.config_idx[i] = CONFIGURATIONS.index(cfg)
-            for p, comps in enumerate(xml["panels"]):
-                self.type[i, p], self.size[i, p], self.color[i, p], self.number[i, p], self.position_mask[i, p] = _pack_panel(comps)
+            t, s, c, n, pos, pos_valid, uni = _pack_problem_panels(xml["panels"])
+            self.type[i], self.size[i], self.color[i] = t, s, c
+            self.number[i], self.position_mask[i] = n, pos
+            self.pos_valid[i], self.uniform[i] = pos_valid, uni
 
     def __len__(self):
-        return len(self.samples) * 16
+        return len(self.samples) if self.by_problem else len(self.samples) * 16
 
     def __getitem__(self, idx):
-        prob_idx, panel_idx = divmod(idx, 16)
-        with np.load(self.samples[prob_idx][1], allow_pickle=False) as d:
-            img = d["image"][panel_idx]
-        if self.image_size is not None and img.shape[-1] != self.image_size:
-            img = cv2.resize(img, (self.image_size, self.image_size), interpolation=cv2.INTER_AREA)
+        if self.by_problem:
+            prob_idx = idx
+            with np.load(self.samples[prob_idx][1], allow_pickle=False) as data:
+                imgs = _resize_batch(data["image"], self.image_size)
+            img_tensor = torch.from_numpy(imgs.astype(np.float32) / 255.0).unsqueeze(1)
+            sl = slice(None)
+        else:
+            prob_idx, panel_idx = divmod(idx, 16)
+            with np.load(self.samples[prob_idx][1], allow_pickle=False) as data:
+                img = data["image"][panel_idx]
+            if self.image_size is not None and img.shape[-1] != self.image_size:
+                img = cv2.resize(img, (self.image_size, self.image_size), interpolation=cv2.INTER_AREA)
+            img_tensor = torch.from_numpy(img.astype(np.float32) / 255.0).unsqueeze(0)
+            sl = panel_idx
 
         return {
-            "image": torch.from_numpy(img.astype(np.float32) / 255.0).unsqueeze(0),
-            "type": torch.from_numpy(self.type[prob_idx, panel_idx]),
-            "size": torch.from_numpy(self.size[prob_idx, panel_idx]),
-            "color": torch.from_numpy(self.color[prob_idx, panel_idx]),
-            "number": torch.from_numpy(self.number[prob_idx, panel_idx]),
-            "position_mask": torch.from_numpy(self.position_mask[prob_idx, panel_idx]),
+            "image": img_tensor,
+            "type": torch.from_numpy(self.type[prob_idx, sl]),
+            "size": torch.from_numpy(self.size[prob_idx, sl]),
+            "color": torch.from_numpy(self.color[prob_idx, sl]),
+            "number": torch.from_numpy(self.number[prob_idx, sl]),
+            "position_mask": torch.from_numpy(self.position_mask[prob_idx, sl]),
+            "pos_valid": torch.from_numpy(self.pos_valid[prob_idx, sl]),
+            "uniform": torch.from_numpy(self.uniform[prob_idx, sl]),
             "num_components": int(self.num_components[prob_idx]),
             "config_idx": int(self.config_idx[prob_idx]),
         }

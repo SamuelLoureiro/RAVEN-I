@@ -14,6 +14,15 @@ CONFIGURATIONS = [
     "left_center_single_right_center_single",
     "up_center_single_down_center_single",
 ]
+CONFIG_SLOTS = {
+    "center_single": (1,),
+    "distribute_four": (4,),
+    "distribute_nine": (9,),
+    "in_center_single_out_center_single": (1, 1),
+    "in_distribute_four_out_center_single": (1, 4),
+    "left_center_single_right_center_single": (1, 1),
+    "up_center_single_down_center_single": (1, 1),
+}
 RULES = ["Constant", "Progression", "Arithmetic", "Distribute_Three"]
 ATTRIBUTES = ["Number", "Position", "Type", "Size", "Color"]
 
