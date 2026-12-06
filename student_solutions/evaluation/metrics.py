@@ -8,6 +8,8 @@ from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
 
 from student_solutions.utils.xml_parser import RULES
 
+RULE_SLOT_MAP = {"Number/Position": 0, "Number": 0, "Position": 0, "Type": 1, "Size": 2, "Color": 3}
+
 
 def classification_metrics(y_true, y_pred, labels, names=None):
     """Compute accuracy, macro-F1, per-class F1, and confusion matrix."""
@@ -25,12 +27,7 @@ def classification_metrics(y_true, y_pred, labels, names=None):
 
 
 def evaluate_rules(true_rules_list, pred_rules_list):
-    """Evaluate predicted rules against XML ground truth across a list of problems.
-
-    Args:
-        true_rules_list: list of prob['rules'] -> [[(rule, attr), ...], ...]
-        pred_rules_list: list in the exact same structure returned by a reasoner.
-    """
+    """Evaluate predicted rules against XML ground truth across a list of problems."""
     y_true_rule, y_pred_rule = [], []
     by_attr_true = defaultdict(list)
     by_attr_pred = defaultdict(list)
@@ -38,7 +35,13 @@ def evaluate_rules(true_rules_list, pred_rules_list):
 
     for true_comps, pred_comps in zip(true_rules_list, pred_rules_list):
         for t_comp, p_comp in zip(true_comps, pred_comps):
-            for (t_rule, t_attr), (p_rule, p_attr) in zip(t_comp, p_comp):
+            t_slots = {RULE_SLOT_MAP[attr]: (rule, attr) for rule, attr in t_comp}
+            p_slots = {RULE_SLOT_MAP[attr]: (rule, attr) for rule, attr in p_comp}
+            for slot in sorted(t_slots):
+                if slot not in p_slots:
+                    continue
+                t_rule, t_attr = t_slots[slot]
+                p_rule, p_attr = p_slots[slot]
                 y_true_rule.append(t_rule)
                 y_pred_rule.append(p_rule)
                 by_attr_true[t_attr].append(t_rule)
@@ -71,6 +74,32 @@ def evaluate_attributes(y_true_dict, y_pred_dict):
             "macro_f1": float(f1_score(y_t, y_p, average="macro", zero_division=0)),
         }
     return results
+
+
+def position_metrics(gt_pos, pred_pos, pos_valid):
+    multi = pos_valid.sum(axis=-1) > 1.5
+    if not multi.any():
+        return None, None
+    slots_mask = multi[..., None] & (pos_valid > 0.5)
+    slot_acc = float((gt_pos[slots_mask] == pred_pos[slots_mask]).mean())
+    exact = (((gt_pos == pred_pos) | (pos_valid < 0.5)).all(axis=-1))[multi]
+    return slot_acc, float(exact.mean())
+
+
+def has_perception_error(gt, pred, idx, scalar_attrs=("type", "size", "color", "number"), check_position=True, check_uniform=True):
+    for attr in scalar_attrs:
+        valid = gt[attr][idx] >= 0
+        if (gt[attr][idx][valid] != pred[attr][idx][valid]).any():
+            return True
+    if check_position and "position" in pred:
+        _, exact = position_metrics(gt["position_mask"][idx], pred["position"][idx], gt["pos_valid"][idx])
+        if exact is not None and exact < 1.0:
+            return True
+    if check_uniform and "uniform" in pred:
+        valid_u = gt["uniform"][idx] >= 0
+        if (gt["uniform"][idx][valid_u] != pred["uniform"][idx][valid_u]).any():
+            return True
+    return False
 
 
 def plot_confusion_matrix(cm, class_names, title="Confusion Matrix", save_path=None):
