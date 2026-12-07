@@ -1,0 +1,17 @@
+# Tested on Python 3.12.3 (CUDA or CPU)
+matplotlib==3.9.0
+numpy==1.26.4
+tqdm==4.66.4
+scipy==1.13.1
+opencv-python==4.8.0.74
+pillow==10.3.0
+pytest==8.0.2
+
+# ML & analysis
+torch>=2.0.0
+torchvision>=0.15.0
+scikit-learn>=1.4.0
+seaborn>=0.13.0
+pandas>=2.0.0
+jupyter>=1.0.0
+ipykernel>=6.0.0
