@@ -1,6 +1,6 @@
 # Planification — *Learning Symbolic Representation with RAVEN-I*
 
-> Module IAS (ENIB) · Binôme · **3 semaines** : du 16/11 au 06/12/2026
+> Module IAS (ENIB) · **3 semaines** : du 16/11 au 06/12/2026
 
 ## 1. Objectif
 
@@ -12,63 +12,50 @@
 
 Supervision : les fichiers `.xml` (attributs et règles vérité terrain). Split imposé : **60 / 20 / 20**.
 
-## 2. Organisation
+## 2. Organisation & Architecture Retenue
 
-**Le binôme travaille ensemble sur la même approche**, en pair programming et en échangeant régulièrement les rôles (conception, implémentation, tests, analyse), afin que les deux membres maîtrisent l'ensemble du projet.
+Après accord avec l'enseignant pour concentrer le module de raisonnement sur **un seul modèle appris**, le pipeline final suit une **architecture neuro-symbolique en 2 étapes** :
 
-* **Architecture commune (pipeline en 2 étapes) :**
-  * **Étape 1 — Perception :** extraction des attributs (*Number, Position, Type, Size, Color*) à partir des images (CNN multi-têtes / ResNet-18).
-  * **Étape 2 — Raisonnement :** inférence des règles (*Constant, Progression, Arithmetic, Distribute_Three*) et sélection de la réponse (0–7).
-* **Comparaison de modèles de raisonnement** (demandée par le sujet) :
-  * baseline par **solveur symbolique** (pour valider la compréhension des règles sur la vérité terrain) ;
-  * évaluation et comparaison **arbre de décision vs Transformer** sur les attributs (vérité terrain puis prédits).
-* **Suivi commun :**
-  * même dataset (`--seed 42`) et **même split 60 / 20 / 20** ;
-  * mêmes métriques : accuracy des attributs, accuracy des règles, accuracy de résolution, F1-score, matrices de confusion ;
-  * commits réguliers des deux membres du binôme sur le dépôt partagé.
+* **Étape 1 — Perception (`PerceptionNet` — ResNet-18 1 canal) :** extraction des attributs (*Type, Size, Color, Number, Position multi-label 9 slots, Uniform*) à partir des images `(1, 160, 160)` sur l'ensemble des 7 configurations spatiales.
+* **Étape 2 — Raisonnement (`TransformerReasoner` — Masked 3×3 Grid Transformer) :** unique modèle de raisonnement retenu ; prédit les règles par ligne et la distribution de la case manquante `(2, 2)` sans observer les candidats (prévention du *candidate shortcutting*), puis score les 8 candidats.
+* **Protocole commun :**
+  * même seed (`--seed 42`) et **même split 60 / 20 / 20** (`test-1k` pour le prototypage, `RAVEN-10k` pour l'entraînement et l'évaluation finale) ;
+  * mêmes métriques : accuracy et Macro-F1 des attributs, `SlotAcc`/`SlotF1`/`PanelExact` de position, accuracy/Macro-F1/`JointAcc` des règles, matrices de confusions, accuracy de résolution (`± IC 95%`), analyse de propagation d'erreurs et stress test sous bruit gaussien.
 
 ## 3. Planning
 
 ### Semaine 1 (16/11 → 22/11) : données et compréhension
-- Environnement (`requirements.txt`), génération de `test-1k` puis `RAVEN-10k` (avec `--seed 42`).
-- Notebook `exploration.ipynb` : grille 3×3 + 8 candidats, retrouver la réponse à la main.
-- Décoder `meta_matrix`, `meta_target`, `meta_answer_mods` et le XML (règles par **lignes uniquement**).
-- Statistiques : distribution des règles, configurations, types d'objets, vérification du split 60/20/20.
-- **Fin de semaine** : un raisonnement qui marche à partir des **attributs vérité terrain** (solveur symbolique proche de 100 % pour valider les règles, puis premier prototype d'arbre de décision / Transformer).
+- Environnement (`requirements.txt`), génération de `test-1k` puis `RAVEN-10k` (`--seed 42`).
+- Notebook `notebooks/exploration.ipynb` : grille 3×3 + 8 candidats, décodage de `meta_matrix`, `meta_target`, `meta_answer_mods` et XML (règles par **lignes uniquement**).
+- Vérification de cohérence `.npz` ↔ `.xml` sur **7 000 / 7 000** problèmes, statistiques et vérification du split 60/20/20.
 
-### Semaine 2 (23/11 → 29/11) : perception sur `center_single`
-- Modèle de perception sur `center_single` : d'abord **un seul attribut** (`Type`), puis tous les attributs.
-- Brancher la perception sur le raisonnement → pipeline complet image → réponse.
-- Comparer le raisonnement sur attributs **vérité terrain** vs **prédits** (solveur symbolique, arbre de décision, Transformer).
-- **Fin de semaine** : pipeline complet fonctionnel sur `center_single` + premières métriques.
+### Semaine 2 (23/11 → 29/11) : perception et raisonnement Transformer
+- Perception sur `center_single` puis extension aux 7 configurations (`AdaptiveAvgPool2d((3, 3))`, 2 composants, masques `position` et flags `uniform`).
+- Conception et entraînement du `TransformerReasoner` (Masked 3×3 Grid Modeling + augmentation par permutation des 3 lignes `3! = 6`).
 
-### Semaine 3 (30/11 → 06/12) : généralisation, comparaison, rendu
-- **Lun–Mar** : étendre aux autres configurations (2 composants, puis `distribute_four/nine` et configurations imbriquées).
-- **Mer** : évaluation finale sur le test set. **Arrêt des nouvelles fonctionnalités.**
-- **Jeu** : tableau comparatif des modèles testés, analyse d'erreurs, README.
-- **Ven** : slides, démo, répétition.
-- **Week-end** : corrections finales.
+### Semaine 3 (30/11 → 06/12) : généralisation, évaluation finale et rendu
+- Extension complète de `PerceptionNet` + `TransformerReasoner` aux 7 configurations sur `test-1k` et `RAVEN-10k`.
+- Évaluation finale sur le `test` set (`results/eval_test1k.json`, `results/eval_test1k_noise010.json`, `results/eval_raven10k.json`).
+- Script de démonstration visuelle (`demo.py`), tests unitaires (`pytest`), analyse d'erreurs et `README.md`.
 
-## 4. Comparaison finale (à remplir)
+## 4. Résultats Finaux (Test Set — `TransformerReasoner`)
 
-| Accuracy (test) | Solveur symbolique | Arbre de décision | Transformer |
-|---|---|---|---|
-| Attributs (moyenne — étape 1) | — | — | — |
-| Règles, attributs vérité terrain | | | |
-| Règles, attributs prédits | | | |
-| Résolution (hasard = 12,5 %) | | | |
+| Régime / Dataset | `n` | Attr. Scalaires (Type/Size/Color/Num) | Position (`SlotAcc` / `SlotF1` / `Exact`) | `RuleAcc` / `RuleF1` | `JointAcc` | Résolution (hasard = 12,5 %) |
+|---|---:|---|---|---|---|---|
+| **`test-1k` — XML GT (Regime 1)** | 1 400 | — | — | 99,41% / 99,15% | 99,26% | **96,21% ± 1,00%** |
+| **`test-1k` — ResNet-18 Pred (Regime 2)** | 1 400 | 99,98 / 99,65 / 99,97 / 100,00% | 100,00 / 100,00 / 100,00% | 99,07% / 98,81% | 98,92% | **95,14% ± 1,13%** (-1,07 pp) |
+| **`test-1k` — Bruit gaussien `std=0,10`** | 1 400 | 99,08 / 98,07 / 58,80 / 99,28% | 99,99 / 99,99 / 99,92% | 92,48% / 91,04% | 92,32% | **75,00% ± 2,27%** (-21,21 pp) |
+| **`RAVEN-10k` — XML GT (Regime 1)** | 14 000 | — | — | 99,96% / 99,94% | 99,93% | **98,04% ± 0,23%** |
+| **`RAVEN-10k` — ResNet-18 Pred (Regime 2)** | 14 000 | 100,00 / 99,74 / 100,00 / 100,00% | 100,00 / 100,00 / 100,00% | 99,92% / 99,88% | 99,89% | **97,85% ± 0,24%** (-0,19 pp) |
 
-Questions d'analyse (demandées par le sujet) :
-- Quelles **règles** sont les plus difficiles ? Quels **attributs** ? Quelles **configurations** ?
-- Comment les erreurs de perception se propagent-elles dans le raisonnement ?
-- Arbre de décision vs Transformer vs solveur symbolique : font-ils les mêmes erreurs ? Interprétabilité vs performance ?
+**Synthèse de l'analyse d'erreurs (`RAVEN-10k`, `n=14 000`) :**
+- **Attribut et configuration les plus difficiles en perception :** `Size` (`99,74%`, `875` erreurs sur `224 000` panneaux, dont `853` confusions `0.7 → 0.6`) concentrées dans `in_distribute_four_out_center_single` (`99,63%`).
+- **Règle la plus difficile :** `Arithmetic` (`F1 = 99,75%` en Regime 2 sur `RAVEN-10k`, `97,92%` sur `test-1k`).
+- **Configurations les plus difficiles en résolution :** `distribute_nine` (`93,55%`) et `distribute_four` (`95,35%`), principalement lorsque `Uniformity=False` sur une règle `Constant` (représentation par `MIXED_TOKEN` au niveau panneau).
+- **Propagation d'erreurs (`RAVEN-10k`) :** sur `13 083` problèmes sans erreur de perception (`0-err`), résolution à **98,31%** ; sur `917` problèmes avec `≥1` erreur de perception, résolution à **91,28%** (chute globale de seulement `-0,19 pp`).
 
 ## 5. Rendu
 
-- **Code** : génération, notebook d'exploration, modèles, entraînement, évaluation.
-- **README (≤ 2 pages, style liste)** : noms, implémentation, variantes, « avec plus de temps… et comment », installation et exécution reproductibles, bibliothèques utilisées, **déclaration d'utilisation d'IA**.
-- **Soutenance** : approche retenue, résultats comparatifs (tableaux, courbes), analyse d'erreurs, limites, éthique (par ex. ce que signifie qu'une IA « réussit un test de QI », raccourcis dans les datasets), **démo** du pipeline.
-
-> [!IMPORTANT]
-> - Commits **réguliers** sur au moins 2 semaines : c'est un critère de notation.
-> - Chacun doit pouvoir **expliquer chaque ligne de son code**. Sans ça, pas de note.
+- **Code** : génération (`I-RAVEN/`), exploration (`notebooks/exploration.ipynb`), modèles (`perception.py`, `transformer_reasoner.py`), entraînement (`train_perception.py`, `train_transformer.py`), évaluation & démo (`metrics.py`, `eval_pipeline.py`, `demo.py`), tests (`student_solutions/tests/`).
+- **README (`README.md`, ≤ 2 pages)** : auteur, implémentation, variantes, perspectives avec *« comment »*, installation/exécution reproductible, éthique et **déclaration d'utilisation d'IA**.
+- **Soutenance** : résultats quantitatifs (`results/`), analyse d'erreurs, limites, éthique et démonstration visuelle (`results/demo/`).
