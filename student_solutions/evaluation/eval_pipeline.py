@@ -1,13 +1,18 @@
 import argparse
+import json
+import sys
 from pathlib import Path
 import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-from sklearn.metrics import accuracy_score
 import torch
 from torch.utils.data import DataLoader
+
+_PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
 
 from student_solutions.evaluation.metrics import (
     classification_metrics,
@@ -50,15 +55,13 @@ def load_transformer(ckpt_path, device):
     model = TransformerReasoner(**ckpt["hparams"]).to(device)
     model.load_state_dict(ckpt["state_dict"])
     model.eval()
-    return model
+    return model, ckpt
 
 
 def _unpack_batch_preds(logits, attrs, batch_size, num_components):
     packed = {}
     for attr in attrs:
         y = logits[attr]
-        if num_components == 1:
-            y = y.unsqueeze(1)
         if attr in SCALAR_CLASSES:
             arr = y.argmax(dim=-1).cpu().numpy().reshape(batch_size, 16, num_components)
             if num_components == 1:
@@ -110,7 +113,7 @@ def predict_dataset(model, ckpt, data_dir, configs, split, device, batch_size=16
 
 
 def _ci95(acc, n):
-    return 1.96 * np.sqrt(acc * (1.0 - acc) / max(n, 1))
+    return float(1.96 * np.sqrt(acc * (1.0 - acc) / max(n, 1)))
 
 
 def _print_confusions(attr, cm, names):
@@ -127,6 +130,41 @@ def _print_confusions(attr, cm, names):
         print(f"  {attr:<8}: {sum(x[0] for x in pairs)} errors | top: {top}")
 
 
+def plot_training_curves(history, title, save_path):
+    if not history:
+        return None
+    epochs = [h["epoch"] for h in history]
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+    if "train_loss" in history[0]:
+        axes[0].plot(epochs, [h["train_loss"] for h in history], label="train_loss", marker="o", markersize=3)
+        axes[0].plot(epochs, [h["val_loss"] for h in history], label="val_loss", marker="s", markersize=3)
+        axes[0].set_title(f"{title} - Loss")
+        axes[0].set_xlabel("Epoch")
+        axes[0].legend()
+        for attr in history[0].get("val_accs", {}):
+            vals = [h["val_accs"].get(attr) for h in history]
+            pts = [(e, v * 100.0) for e, v in zip(epochs, vals) if v is not None]
+            if pts:
+                axes[1].plot([p[0] for p in pts], [p[1] for p in pts], label=attr, marker="o", markersize=3)
+        axes[1].set_title(f"{title} - Val Accuracy (%)")
+        axes[1].set_xlabel("Epoch")
+        axes[1].legend()
+    else:
+        axes[0].plot(epochs, [h["loss"] for h in history], label="val_loss", marker="o", markersize=3)
+        axes[0].set_title(f"{title} - Val Loss")
+        axes[0].set_xlabel("Epoch")
+        axes[0].legend()
+        axes[1].plot(epochs, [h["rule_acc"] * 100.0 for h in history], label="rule_acc", marker="o", markersize=3)
+        axes[1].plot(epochs, [h["solve_acc"] * 100.0 for h in history], label="solve_acc", marker="s", markersize=3)
+        axes[1].set_title(f"{title} - Val Accuracy (%)")
+        axes[1].set_xlabel("Epoch")
+        axes[1].legend()
+    plt.tight_layout()
+    fig.savefig(save_path, dpi=150)
+    plt.close(fig)
+    return save_path
+
+
 def evaluate_perception(ckpt, probs, cfg_all, configs, gt, pred, save_cm_dir=None):
     attrs = list(ckpt["attrs"])
     scalar_attrs = [a for a in ("type", "size", "color", "number") if a in attrs]
@@ -138,6 +176,9 @@ def evaluate_perception(ckpt, probs, cfg_all, configs, gt, pred, save_cm_dir=Non
     for attr in scalar_attrs:
         names = ATTR_NAMES[attr]
         valid = gt[attr].reshape(-1) >= 0
+        if not valid.any():
+            print(f"  {attr:<8}: n/a")
+            continue
         cm_res = classification_metrics(gt[attr].reshape(-1)[valid], pred[attr].reshape(-1)[valid], labels=list(range(len(names))), names=names)
         cms[attr] = cm_res["confusion_matrix"]
         print(f"  {attr:<8}: Acc={attr_sum[attr]['accuracy']*100:6.2f}% | Macro-F1={attr_sum[attr]['macro_f1']*100:6.2f}%")
@@ -145,22 +186,29 @@ def evaluate_perception(ckpt, probs, cfg_all, configs, gt, pred, save_cm_dir=Non
             fig = plot_confusion_matrix(cms[attr], names, title=f"{ckpt['backbone']} - {attr}", save_path=Path(save_cm_dir) / f"cm_{ckpt['backbone']}_{attr}.png")
             plt.close(fig)
 
+    pos_summary = None
     if "position" in attrs:
-        slot_acc, exact_acc = position_metrics(gt["position_mask"], pred["position"], gt["pos_valid"])
+        slot_acc, slot_f1, exact_acc = position_metrics(gt["position_mask"], pred["position"], gt["pos_valid"])
         if slot_acc is not None:
-            print(f"  position: SlotAcc={slot_acc*100:6.2f}% | PanelExact={exact_acc*100:6.2f}% (multi-slot grids)")
+            pos_summary = {"slot_acc": slot_acc, "slot_f1": slot_f1, "panel_exact": exact_acc}
+            print(f"  position: SlotAcc={slot_acc*100:6.2f}% | SlotF1={slot_f1*100:6.2f}% | PanelExact={exact_acc*100:6.2f}% (multi-slot grids)")
+
+    uni_acc = None
     if "uniform" in attrs:
         valid_u = gt["uniform"].reshape(-1) >= 0
-        uni_acc = float((gt["uniform"].reshape(-1)[valid_u] == pred["uniform"].reshape(-1)[valid_u]).mean())
-        print(f"  uniform : Acc={uni_acc*100:6.2f}%")
+        if valid_u.any():
+            uni_acc = float((gt["uniform"].reshape(-1)[valid_u] == pred["uniform"].reshape(-1)[valid_u]).mean())
+            print(f"  uniform : Acc={uni_acc*100:6.2f}%")
 
     print("\n--- Perception Confusion Summary ---")
     for attr in scalar_attrs:
-        _print_confusions(attr, cms[attr], ATTR_NAMES[attr])
+        if attr in cms:
+            _print_confusions(attr, cms[attr], ATTR_NAMES[attr])
 
     print("\n--- Per-Configuration Perception Breakdown ---")
     print(f"{'Configuration':<40} {'N':>5} {'AttrAcc':>8} {'PosEx':>7}")
     print("-" * 64)
+    per_cfg = {}
     for cfg in configs:
         idxs = np.where(cfg_all == CONFIGURATIONS.index(cfg))[0]
         if len(idxs) == 0:
@@ -172,9 +220,19 @@ def evaluate_perception(ckpt, probs, cfg_all, configs, gt, pred, save_cm_dir=Non
             if valid.any():
                 sc_accs.append(float((y_true[valid] == y_pred[valid]).mean()))
         mean_sc = float(np.mean(sc_accs)) if sc_accs else 0.0
-        _, pos_exact = position_metrics(gt["position_mask"][idxs], pred["position"][idxs], gt["pos_valid"][idxs]) if "position" in attrs else (None, None)
+        _, _, pos_exact = position_metrics(gt["position_mask"][idxs], pred["position"][idxs], gt["pos_valid"][idxs]) if "position" in attrs else (None, None, None)
         pos_str = f"{pos_exact*100:6.2f}%" if pos_exact is not None else "    —  "
         print(f"{cfg:<40} {len(idxs):>5} {mean_sc*100:>7.2f}% {pos_str}")
+        per_cfg[cfg] = {"n": int(len(idxs)), "attr_acc": mean_sc, "pos_exact": pos_exact}
+
+    return {
+        "backbone": ckpt["backbone"],
+        "n_problems": len(probs),
+        "attributes": attr_sum,
+        "position": pos_summary,
+        "uniform_acc": uni_acc,
+        "per_config": per_cfg,
+    }
 
 
 def evaluate_transformer_regime(title, probs, cfg_all, configs, outs, save_cm_path=None):
@@ -190,11 +248,11 @@ def evaluate_transformer_regime(title, probs, cfg_all, configs, outs, save_cm_pa
     ci = _ci95(solve_acc, n)
 
     print(f"\n=== {title} (n={n}) ===")
-    print(f"{'Model':<13} {'RuleAcc':>8} {'RuleF1':>7} {'AttrDis':>8} {'TypeR':>7} {'SizeR':>7} {'ColorR':>7} {'SolveAcc':>15}")
-    print("-" * 80)
+    print(f"{'Model':<13} {'RuleAcc':>8} {'RuleF1':>7} {'AttrDis':>8} {'Joint':>7} {'TypeR':>7} {'SizeR':>7} {'ColorR':>7} {'SolveAcc':>15}")
+    print("-" * 88)
     print(
         f"{'Transformer':<13} {rule_metrics['accuracy']*100:>7.2f}% {rule_metrics['macro_f1']*100:>6.2f}% "
-        f"{rule_metrics['attr_match_accuracy']*100:>7.2f}% "
+        f"{rule_metrics['attr_match_accuracy']*100:>7.2f}% {rule_metrics['joint_accuracy']*100:>6.2f}% "
         f"{by_attr.get('Type', {'accuracy': 0.0})['accuracy']*100:>6.2f}% "
         f"{by_attr.get('Size', {'accuracy': 0.0})['accuracy']*100:>6.2f}% "
         f"{by_attr.get('Color', {'accuracy': 0.0})['accuracy']*100:>6.2f}% "
@@ -218,6 +276,7 @@ def evaluate_transformer_regime(title, probs, cfg_all, configs, outs, save_cm_pa
         plt.close(fig)
 
     ok = pred_ans == true_ans
+    per_cfg = {}
     print("\n  Per-Configuration Breakdown:")
     print(f"  {'Configuration':<40} {'N':>5} {'RuleAcc':>8} {'SolveAcc':>9}")
     print("  " + "-" * 66)
@@ -228,8 +287,25 @@ def evaluate_transformer_regime(title, probs, cfg_all, configs, outs, save_cm_pa
         cfg_rm = evaluate_rules([true_rules[k] for k in idxs], [pred_rules[k] for k in idxs])
         cfg_solve = float(ok[idxs].mean())
         print(f"  {cfg:<40} {len(idxs):>5} {cfg_rm['accuracy']*100:>7.2f}% {cfg_solve*100:>8.2f}%")
+        per_cfg[cfg] = {"n": int(len(idxs)), "rule_acc": cfg_rm["accuracy"], "joint_acc": cfg_rm["joint_accuracy"], "solve_acc": cfg_solve}
 
-    return {"rm": rule_metrics, "solve_acc": solve_acc, "ok": ok}
+    return {"rm": rule_metrics, "solve_acc": solve_acc, "ci95": ci, "ok": ok, "per_config": per_cfg}
+
+
+def _serialize_regime(summary):
+    rm = summary["rm"]
+    return {
+        "solve_acc": summary["solve_acc"],
+        "ci95": summary["ci95"],
+        "rule_acc": rm["accuracy"],
+        "rule_macro_f1": rm["macro_f1"],
+        "attr_match_acc": rm["attr_match_accuracy"],
+        "joint_acc": rm["joint_accuracy"],
+        "per_rule_f1": rm["per_class_f1"],
+        "by_attribute": rm["by_attribute"],
+        "confusion_matrix": rm["confusion_matrix"].tolist(),
+        "per_config": summary["per_config"],
+    }
 
 
 def main():
@@ -243,6 +319,7 @@ def main():
     parser.add_argument("--noise-std", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--save-cm-dir", type=str, default=None)
+    parser.add_argument("--save-json", type=str, default=None)
     args = parser.parse_args()
 
     if not args.perception_ckpt and not args.reasoner_ckpt:
@@ -262,25 +339,43 @@ def main():
     else:
         configs = CONFIGURATIONS
 
+    report = {
+        "data_dir": args.data_dir,
+        "split": args.split,
+        "configs": list(configs),
+        "noise_std": args.noise_std,
+    }
+
     if perception is not None:
         probs, cfg_all, gt, pred = predict_dataset(
             perception, p_ckpt, args.data_dir, configs, args.split, device,
             batch_size=args.batch_size, noise_std=args.noise_std, seed=args.seed,
         )
-        evaluate_perception(p_ckpt, probs, cfg_all, configs, gt, pred, save_cm_dir=args.save_cm_dir)
+        report["n_problems"] = len(probs)
+        report["perception"] = evaluate_perception(p_ckpt, probs, cfg_all, configs, gt, pred, save_cm_dir=args.save_cm_dir)
+        if args.save_cm_dir and p_ckpt.get("history"):
+            plot_training_curves(p_ckpt["history"], f"Perception ({p_ckpt['backbone']})", Path(args.save_cm_dir) / "curves_perception.png")
     else:
         probs = [load_problem(p, load_images=False) for _, p in get_files(args.data_dir, configs, args.split)]
         cfg_all = np.array([CONFIGURATIONS.index(p["config"]) for p in probs], dtype=np.int64)
         gt, pred = None, None
+        report["n_problems"] = len(probs)
 
     if args.reasoner_ckpt:
-        transformer = load_transformer(args.reasoner_ckpt, device)
+        transformer, t_ckpt = load_transformer(args.reasoner_ckpt, device)
+        if args.save_cm_dir and t_ckpt.get("history"):
+            plot_training_curves(t_ckpt["history"], "TransformerReasoner", Path(args.save_cm_dir) / "curves_transformer.png")
+
         gt_items = [problem_to_arrays(p) for p in probs]
         gt_outs = transformer.solve_batch(gt_items)
         cm_gt = Path(args.save_cm_dir) / "cm_rules_gt_transformer.png" if args.save_cm_dir else None
         gt_sum = evaluate_transformer_regime("Regime 1: XML Ground Truth -> Transformer", probs, cfg_all, configs, gt_outs, save_cm_path=cm_gt)
+        report["regime1_gt"] = _serialize_regime(gt_sum)
 
-        if p_ckpt is not None and {"type", "size", "color"}.issubset(p_ckpt["attrs"]):
+        needs_np = any(max(CONFIG_SLOTS[c]) > 1 for c in configs)
+        if p_ckpt is not None and needs_np and not {"number", "position"}.issubset(p_ckpt["attrs"]):
+            print("\n[Warning] Skipping Regime 2: multi-slot configs require 'number' and 'position' heads in perception checkpoint.")
+        elif p_ckpt is not None and {"type", "size", "color"}.issubset(p_ckpt["attrs"]):
             scalar_attrs = [a for a in ("type", "size", "color", "number") if a in p_ckpt["attrs"]]
             pred_items = []
             has_perc_err = np.zeros(len(probs), dtype=bool)
@@ -301,14 +396,28 @@ def main():
             pred_outs = transformer.solve_batch(pred_items)
             cm_pred = Path(args.save_cm_dir) / "cm_rules_pred_transformer.png" if args.save_cm_dir else None
             pred_sum = evaluate_transformer_regime("Regime 2: Predicted Perception -> Transformer", probs, cfg_all, configs, pred_outs, save_cm_path=cm_pred)
+            report["regime2_pred"] = _serialize_regime(pred_sum)
 
             n_err = int(has_perc_err.sum())
             n_clean = len(probs) - n_err
             drop = (pred_sum["solve_acc"] - gt_sum["solve_acc"]) * 100
-            clean_acc = pred_sum["ok"][~has_perc_err].mean() * 100 if n_clean else 0.0
-            noisy_acc = pred_sum["ok"][has_perc_err].mean() * 100 if n_err else 0.0
+            clean_acc = float(pred_sum["ok"][~has_perc_err].mean()) if n_clean else 0.0
+            noisy_acc = float(pred_sum["ok"][has_perc_err].mean()) if n_err else 0.0
+            report["error_propagation"] = {
+                "clean_perc": n_clean,
+                "noisy_perc": n_err,
+                "drop_pp": drop,
+                "clean_solve_acc": clean_acc,
+                "noisy_solve_acc": noisy_acc,
+            }
             print(f"\n=== Error Propagation Summary (clean_perc={n_clean}, noisy_perc={n_err}) ===")
-            print(f"  Transformer : GT={gt_sum['solve_acc']*100:6.2f}% -> Pred={pred_sum['solve_acc']*100:6.2f}% (drop {drop:+5.2f} pp) | 0-err={clean_acc:6.2f}% | >=1-err={noisy_acc:6.2f}%")
+            print(f"  Transformer : GT={gt_sum['solve_acc']*100:6.2f}% -> Pred={pred_sum['solve_acc']*100:6.2f}% (drop {drop:+5.2f} pp) | 0-err={clean_acc*100:6.2f}% | >=1-err={noisy_acc*100:6.2f}%")
+
+    if args.save_json:
+        json_path = Path(args.save_json)
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(f"\nSaved JSON report to {json_path}")
 
 
 if __name__ == "__main__":
