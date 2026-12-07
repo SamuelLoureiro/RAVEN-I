@@ -1,7 +1,6 @@
 # RAVEN-I Symbolic Representation Learning
 
-**Author:** Samuel *(add full surname before final submission)*  
-**Module:** IAS — ENIB (2026)
+
 
 ---
 
