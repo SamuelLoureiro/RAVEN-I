@@ -132,9 +132,12 @@ class TransformerReasoner(nn.Module):
             for comp_idx in range(n_comp):
                 slots_count = slots[comp_idx]
                 if slots_count > 1:
+                    if n_arr is None or pos_arr is None:
+                        raise ValueError("Multi-slot configurations require both number and position arrays.")
                     masks = np.zeros((9, 9), dtype=np.float32)
                     masks[:8, :slots_count] = pos_arr[:8, comp_idx, :slots_count]
-                    np_num_seqs.append([int(n_arr[p, comp_idx]) for p in range(8)] + [MASK_TOKEN])
+                    num_seq = [int(v) if 0 <= int(v) < 10 else MIXED_TOKEN for v in n_arr[:8, comp_idx]]
+                    np_num_seqs.append(num_seq + [MASK_TOKEN])
                     np_mask_seqs.append(masks)
                     np_grid_ids.append(0 if slots_count <= 4 else 1)
                     np_meta.append((item_idx, comp_idx, slots_count, n_arr, pos_arr))
@@ -163,9 +166,10 @@ class TransformerReasoner(nn.Module):
             prob_num = float(rule_probs[NUM_POS_RULE_COUNT:].sum())
             for k in range(8):
                 cand_num = int(n_arr[8 + k, comp_idx])
+                cand_num_idx = cand_num if 0 <= cand_num < 10 else MIXED_TOKEN
                 cand_mask = pos_arr[8 + k, comp_idx, :slots_count]
                 pos_score = float((cand_mask * pos_true_logprobs[q_idx, :slots_count] + (1.0 - cand_mask) * pos_false_logprobs[q_idx, :slots_count]).sum())
-                num_score = float(np_num_logprobs[q_idx, cand_num])
+                num_score = float(np_num_logprobs[q_idx, cand_num_idx])
                 results[item_idx]["scores"][k] += prob_pos * pos_score + prob_num * num_score
 
         for q_idx, (item_idx, comp_idx, attr_idx) in enumerate(scalar_meta):

@@ -67,7 +67,5 @@ class PerceptionNet(nn.Module):
         out = {}
         for a in self.attrs:
             y = self.heads[f"{a}_head"](feats)
-            if self.num_components > 1:
-                y = y.view(x.size(0), self.num_components, ATTR_CLASSES[a])
-            out[a] = y
+            out[a] = y.view(x.size(0), self.num_components, ATTR_CLASSES[a])
         return out

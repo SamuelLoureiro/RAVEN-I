@@ -15,6 +15,13 @@ MAX_COMPONENTS = 2
 MAX_SLOTS = 9
 
 
+def _file_sort_key(path):
+    parts = path.stem.split("_")
+    if len(parts) > 1 and parts[1].isdigit():
+        return (0, int(parts[1]), path.stem)
+    return (1, 0, path.stem)
+
+
 def get_files(data_dir, configs=None, split="train", max_per_config=None):
     if split not in {"train", "val", "test"}:
         raise ValueError(f"Invalid split: {split}")
@@ -28,10 +35,7 @@ def get_files(data_dir, configs=None, split="train", max_per_config=None):
 
     files = []
     for cfg in cfg_list:
-        paths = sorted(
-            (root / cfg).glob(f"*_{split}.npz"),
-            key=lambda p: int(p.stem.split("_")[1]),
-        )
+        paths = sorted((root / cfg).glob(f"*_{split}.npz"), key=_file_sort_key)
         if max_per_config is not None:
             paths = paths[:max_per_config]
         files.extend((cfg, p) for p in paths)
@@ -59,6 +63,8 @@ def _pack_panel(panel_comps):
         uniform[i, 1] = 1.0 if is_u_size else 0.0
         uniform[i, 2] = 1.0 if is_u_color else 0.0
         if is_u_type:
+            if not 1 <= comp["type"] <= 5:
+                raise ValueError(f"Unsupported entity type {comp['type']} (expected 1..5)")
             type_arr[i] = comp["type"] - 1
         if is_u_size:
             size_arr[i] = comp["size"]

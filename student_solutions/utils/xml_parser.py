@@ -58,7 +58,8 @@ def decode_answer_mods(meta_answer_mods, num_components=2):
     for cand in range(8):
         cand_mods = []
         for c in range(num_components):
-            row = meta_answer_mods[cand * stride + c]
+            row_offset = 2 if (stride == 3 and num_components == 2 and c == 1) else c
+            row = meta_answer_mods[cand * stride + row_offset]
             for col in range(5):
                 if row[col] == 1:
                     cand_mods.append((c, ATTRIBUTES[col]))
@@ -85,7 +86,9 @@ def parse_xml(xml_path):
 
             for ent_el in lay_el.findall("Entity"):
                 bbox = [float(v) for v in json.loads(ent_el.get("bbox"))]
-                slot = next(i for i, box in enumerate(grid) if np.allclose(bbox, box, atol=1e-4))
+                slot = next((i for i, box in enumerate(grid) if np.allclose(bbox, box, atol=1e-4)), None)
+                if slot is None:
+                    raise ValueError(f"Entity bbox {bbox} not found in layout grid ({xml_path})")
                 mask[slot] = 1
                 entities.append({
                     "slot": slot,
