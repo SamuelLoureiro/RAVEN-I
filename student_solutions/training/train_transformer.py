@@ -1,13 +1,18 @@
 import argparse
 import itertools
-from pathlib import Path
 import random
+import sys
+from pathlib import Path
 import numpy as np
 from sklearn.metrics import accuracy_score
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
+
+_PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
 
 from student_solutions.evaluation.metrics import evaluate_rules
 from student_solutions.models.transformer_reasoner import (
@@ -65,7 +70,9 @@ def build_grid_tensors(problems):
 
             num_slots = slots[comp_i]
             if num_slots > 1:
-                np_rule, np_attr = prob["rules"][comp_i][0]
+                np_rule, np_attr = next(
+                    (r, a) for r, a in prob["rules"][comp_i] if a in ("Number/Position", "Number", "Position")
+                )
                 np_nums.append([int(n[p, comp_i]) for p in idx_list])
                 np_masks.append(pos[idx_list, comp_i, :])
                 np_grid_ids.append(0 if num_slots <= 4 else 1)
@@ -108,7 +115,7 @@ def _mask_grids(grids, perm_table, masks=None, rand_perm=True):
 def train_transformer(train_probs, val_probs, args, save_path):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     scalar_tr, np_tr = build_grid_tensors(train_probs)
-    scalar_va, _ = build_grid_tensors(val_probs)
+    scalar_va, np_va = build_grid_tensors(val_probs)
     scalar_loader = DataLoader(scalar_tr, batch_size=args.batch_size, shuffle=True)
     np_loader = DataLoader(np_tr, batch_size=max(64, args.batch_size // 4), shuffle=True) if np_tr is not None else None
 
@@ -144,7 +151,7 @@ def train_transformer(train_probs, val_probs, args, save_path):
                 grid_id, num_slots, np_rule = grid_id.to(device), num_slots.to(device), np_rule.to(device)
                 np_in, np_target, mask_in, mask_target = _mask_grids(num_grid, perm_table, mask_grid, rand_perm=True)
                 np_rule_logits, np_val_logits, np_pos_logits = model.forward_num_pos(np_in, mask_in, grid_id)
-                # Only Constant and Position rules constrain exact slot positions
+                # Panel-level NLL over active slots (matching candidate log-prob scoring scale)
                 is_pos_rule = (np_rule < NUM_POS_RULE_COUNT).float()
                 pos_weight = (slot_idx < num_slots.unsqueeze(1)).float() * is_pos_rule.unsqueeze(1)
                 bce = F.binary_cross_entropy_with_logits(np_pos_logits, mask_target, reduction="none") * pos_weight
@@ -156,14 +163,29 @@ def train_transformer(train_probs, val_probs, args, save_path):
         scheduler.step()
 
         model.eval()
-        val_loss = 0.0
+        val_scalar_loss = 0.0
+        val_np_loss = 0.0
         with torch.no_grad():
             for scalar_grid, attr_id, rule_id in DataLoader(scalar_va, batch_size=1024):
                 scalar_grid, attr_id, rule_id = scalar_grid.to(device), attr_id.to(device), rule_id.to(device)
                 masked_seq, target_val = _mask_grids(scalar_grid, perm_table, rand_perm=False)
                 rule_logits, val_logits = model.forward_scalar(masked_seq, attr_id)
-                val_loss += float((ce_loss(rule_logits, rule_id) + ce_loss(val_logits, target_val)).item()) * scalar_grid.size(0)
-            val_loss /= max(len(scalar_va), 1)
+                val_scalar_loss += float((ce_loss(rule_logits, rule_id) + ce_loss(val_logits, target_val)).item()) * scalar_grid.size(0)
+            val_loss = val_scalar_loss / max(len(scalar_va), 1)
+            if np_va is not None:
+                for num_grid, mask_grid, grid_id, num_slots, np_rule in DataLoader(np_va, batch_size=1024):
+                    num_grid, mask_grid = num_grid.to(device), mask_grid.to(device)
+                    grid_id, num_slots, np_rule = grid_id.to(device), num_slots.to(device), np_rule.to(device)
+                    np_in, np_target, mask_in, mask_target = _mask_grids(num_grid, perm_table, mask_grid, rand_perm=False)
+                    np_rule_logits, np_val_logits, np_pos_logits = model.forward_num_pos(np_in, mask_in, grid_id)
+                    is_pos_rule = (np_rule < NUM_POS_RULE_COUNT).float()
+                    pos_weight = (slot_idx < num_slots.unsqueeze(1)).float() * is_pos_rule.unsqueeze(1)
+                    bce = F.binary_cross_entropy_with_logits(np_pos_logits, mask_target, reduction="none") * pos_weight
+                    batch_np_loss = ce_loss(np_rule_logits, np_rule) + ce_loss(np_val_logits, np_target)
+                    if is_pos_rule.any():
+                        batch_np_loss = batch_np_loss + bce.sum() / is_pos_rule.sum().clamp_min(1.0)
+                    val_np_loss += float(batch_np_loss.item()) * num_grid.size(0)
+                val_loss += val_np_loss / max(len(np_va), 1)
         val_rule_acc, val_solve_acc = eval_on_problems(model, val_probs)
 
         metrics = {"loss": val_loss, "rule_acc": val_rule_acc, "solve_acc": val_solve_acc}
@@ -201,6 +223,9 @@ def main():
     parser.add_argument("--tag", type=str, default=None)
     parser.add_argument("--save-path", type=str, default=None)
     args = parser.parse_args()
+
+    if args.epochs < 1:
+        parser.error("--epochs must be >= 1")
 
     set_seed(args.seed)
     configs = CONFIGURATIONS if args.configs == ["all"] else args.configs
